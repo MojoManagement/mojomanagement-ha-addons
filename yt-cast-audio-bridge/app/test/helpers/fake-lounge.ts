@@ -43,7 +43,12 @@ export class FakeLounge {
     if (this.hang) {
       return new Promise<Response>((_resolve, reject) => signal?.addEventListener('abort', () => reject(signal.reason), { once: true }));
     }
-    if (url.includes('generate_screen_id')) return new Response('screen-1');
+    // Like YouTube since December 2026: a secret only on request, and no session without it.
+    if (url.includes('generate_screen_id')) {
+      if (!url.includes('enable_screen_id_secret_generation=true')) return new Response('screen-1');
+      return Response.json({ screenId: 'screen-1', screenIdSecret: 'secret-1' });
+    }
+    if (url.includes('/bc/bind') && !url.includes('screenIdSecret=secret-1')) return new Response('Invalid or missing screen id secret.', { status: 403 });
     if (url.includes('get_lounge_token_batch')) return Response.json({ screens: [{ loungeToken: 'lounge-1' }] });
     if (url.includes('RID=rpc')) return this.#longPoll(signal);
     if (url.includes('/bc/bind') && String(init?.body) === 'count=0') {

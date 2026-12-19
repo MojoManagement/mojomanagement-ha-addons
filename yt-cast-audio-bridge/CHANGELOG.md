@@ -4,6 +4,10 @@
 
 - _No changes yet._
 
+## 1.1.1
+
+- Fixed: casting failed with `Failed to start YouTubeApp`. Since December 2026 YouTube only accepts a session with a "screen id secret", which `yt-cast-receiver` 2.1.0 does not send (port of its open pull request 12). Phones may see the speaker as a new device once.
+
 ## 1.1.0
 
 Fixes a runaway reconnect loop that could open hundreds of connections to YouTube, use more than a full CPU core and write tens of thousands of log lines per hour. It started when a connection to YouTube failed (for example while the network was not up yet).

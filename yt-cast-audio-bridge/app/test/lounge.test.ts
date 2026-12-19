@@ -28,21 +28,27 @@ let errors: number;
 let terminated: unknown[];
 let session: Session;
 
+function createSession(dataStore?: unknown): Session {
+  const quiet = (): void => undefined;
+  const created = new SessionClass({
+    screenName: 'Test',
+    screenApp: 'ytcr',
+    brand: 'b',
+    model: 'm',
+    dataStore,
+    logger: { error: () => (errors += 1), warn: quiet, info: quiet, debug: quiet, setLevel: quiet },
+  });
+  created.on('terminate', (error) => terminated.push(error));
+  return created;
+}
+
 beforeEach(() => {
   keepAlive = setInterval(() => undefined, 1000);
   lounge = new FakeLounge();
   lounge.install();
   errors = 0;
   terminated = [];
-  const quiet = (): void => undefined;
-  session = new SessionClass({
-    screenName: 'Test',
-    screenApp: 'ytcr',
-    brand: 'b',
-    model: 'm',
-    logger: { error: () => (errors += 1), warn: quiet, info: quiet, debug: quiet, setLevel: quiet },
-  });
-  session.on('terminate', (error) => terminated.push(error));
+  session = createSession();
 });
 
 afterEach(async () => {
@@ -119,4 +125,12 @@ test('a request that is never answered times out', async () => {
   lounge.hang = true;
   const outcome = await Promise.race([session.begin().then(() => 'started', () => 'failed'), sleep(2000).then(() => 'hung')]);
   assert.equal(outcome, 'failed');
+});
+
+test('a stored screen id without a secret is replaced, and the new secret is kept', async () => {
+  const stored = new Map<string, unknown>([['mdxContext.cl', { deviceId: 'device-1', screenId: 'old-screen' }]]);
+  session = createSession({ get: async (key: string) => stored.get(key) ?? null, set: async (key: string, value: unknown) => void stored.set(key, value) });
+  await session.begin();
+  assert.equal(lounge.openPolls, 1);
+  assert.deepEqual(stored.get('mdxContext.cl'), { deviceId: 'device-1', screenId: 'screen-1', screenIdSecret: 'secret-1' });
 });

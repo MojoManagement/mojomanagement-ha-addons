@@ -72,7 +72,7 @@ export function backoffDelay(attempt: number, baseMs: number, maxMs: number): nu
 export function redactSecrets(text: string): string {
   return text
     .replace(/https?:\/\/[^\s"']*googlevideo\.com\/[^\s"']*/g, '<media-url>')
-    .replace(/((?:lounge_?token|loungeIdToken|SAPISID|__Secure-[\w-]+)['"]?\s*[:=]\s*['"]?)[\w%.-]{12,}/gi, '$1<redacted>');
+    .replace(/((?:lounge_?token|loungeIdToken|screenIdSecret|SAPISID|__Secure-[\w-]+)['"]?\s*[:=]\s*['"]?)[\w%.-]{12,}/gi, '$1<redacted>');
 }
 
 export function clamp(value: number, min: number, max: number): number {
