@@ -2,6 +2,8 @@
 FROM node:24-alpine AS build
 WORKDIR /build
 COPY app/package.json app/package-lock.json ./
+# Fixes for the receiver library, applied by "npm ci" (postinstall).
+COPY app/patches ./patches
 RUN npm ci --no-audit --no-fund
 COPY app/tsconfig.json app/tsconfig.build.json ./
 COPY app/src ./src

@@ -56,6 +56,7 @@ export function pickPort(base: number, taken: ReadonlySet<number>): number {
 interface Running {
   handle: ReceiverHandle;
   spec: ReceiverSpec;
+  startedAt: number;
 }
 
 interface Failure {
@@ -88,10 +89,15 @@ export interface SupervisorOptions {
   logger: Logger;
   createReceiver: (spec: ReceiverSpec) => ReceiverHandle;
   now?: () => number;
+  random?: () => number;
 }
 
 const RETRY_BASE_MS = 5_000;
 const RETRY_MAX_MS = 5 * 60_000;
+/** A receiver that ran this long before dying starts again with the shortest pause. */
+const STABLE_MS = 10 * 60_000;
+/** Share of each pause that is left to chance, so that receivers do not retry in step. */
+const RETRY_JITTER = 0.2;
 
 /**
  * Keeps the set of running virtual receivers in line with the devices on the
@@ -278,16 +284,18 @@ export class BridgeSupervisor {
         },
       };
       const handle = this.#options.createReceiver(spec);
+      const startedAt = this.#now();
       handle.onTerminated((reason) => {
         logger.warn(`Receiver for ${device.name} stopped unexpectedly; it will be restarted`, reason);
         this.#running.delete(device.id);
         void handle.stop().catch(() => undefined);
+        // Failures add up across restarts until a receiver proves stable (circuit breaker).
+        if (this.#now() - startedAt >= STABLE_MS) this.#failures.delete(device.id);
         this.#recordFailure(device.id, reason);
         void this.reconcile();
       });
       await handle.start();
-      this.#running.set(device.id, { handle, spec });
-      this.#failures.delete(device.id);
+      this.#running.set(device.id, { handle, spec, startedAt });
       logger.info(`"${displayName}" is now available in the YouTube app (port ${port})`);
     } catch (err) {
       const message = errorMessage(err);
@@ -303,7 +311,9 @@ export class BridgeSupervisor {
 
   #recordFailure(id: string, message: string): Failure {
     const count = (this.#failures.get(id)?.count ?? 0) + 1;
-    const failure = { count, retryAt: this.#now() + backoffDelay(count, RETRY_BASE_MS, RETRY_MAX_MS), message };
+    const delay = backoffDelay(count, RETRY_BASE_MS, RETRY_MAX_MS);
+    const random = this.#options.random ?? Math.random;
+    const failure = { count, retryAt: this.#now() + Math.round(delay * (1 - RETRY_JITTER * random())), message };
     this.#failures.set(id, failure);
     return failure;
   }

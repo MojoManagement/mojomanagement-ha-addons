@@ -7,8 +7,9 @@ import { CastDiscovery } from './cast/discovery.ts';
 import { CastDeviceRegistry } from './cast/registry.ts';
 import { loadConfig } from './config.ts';
 import { createHttpServer } from './http.ts';
-import { consoleSink, createLogger, LogBuffer } from './logger.ts';
+import { consoleSink, createLogger, LogBuffer, throttleSink } from './logger.ts';
 import { resolveLanBinding } from './net.ts';
+import { countOpenSockets, RunawayGuard } from './runaway.ts';
 import { YtDlpManager } from './resolver/updater.ts';
 import { YtDlpResolver } from './resolver/ytdlp.ts';
 import { StateStore } from './state.ts';
@@ -37,7 +38,12 @@ async function main(): Promise<void> {
   const version = readVersion();
   const { config, warnings } = loadConfig();
   const logBuffer = new LogBuffer(300);
-  const logger = createLogger({ level: config.logLevel, sinks: [consoleSink, (entry) => logBuffer.push(entry)] });
+  let errorLines = 0;
+  const logger = createLogger({
+    level: config.logLevel,
+    sinks: [throttleSink(consoleSink), throttleSink((entry) => logBuffer.push(entry))],
+    onError: () => (errorLines += 1),
+  });
 
   logger.info(`YT Cast Audio Bridge ${version} starting (Node ${process.version})`);
   for (const warning of warnings) logger.warn(warning);
@@ -121,6 +127,20 @@ async function main(): Promise<void> {
   discovery.start();
   const interval = setInterval(scheduleReconcile, RECONCILE_INTERVAL_MS);
 
+  // --- runaway protection ----------------------------------------------------
+  // An unhealthy answer on /healthz makes the Home Assistant watchdog restart the add-on.
+  const guard = new RunawayGuard({
+    countSockets: countOpenSockets,
+    errorCount: () => errorLines,
+    cpuSeconds: () => {
+      const { user, system } = process.cpuUsage();
+      return (user + system) / 1_000_000;
+    },
+    receiverCount: () => supervisor.receiverCount,
+    logger,
+  });
+  const guardTimer = setInterval(() => guard.sample(), 30_000);
+
   // --- status ----------------------------------------------------------------
   const collectProblems = (): Problem[] => {
     const problems: Problem[] = warnings.map((text) => ({ level: 'warning', text }));
@@ -167,8 +187,8 @@ async function main(): Promise<void> {
     uiDir: path.join(import.meta.dirname, '..', 'ui'),
     logger: logger.child('http'),
     getHealth: () => ({
-      // Healthy as long as the control loop keeps running.
-      ok: Date.now() - Math.max(supervisor.lastReconcileAt, startedAt) < RECONCILE_INTERVAL_MS * 6,
+      // Healthy as long as the control loop keeps running and nothing runs away.
+      ok: !guard.tripped && Date.now() - Math.max(supervisor.lastReconcileAt, startedAt) < RECONCILE_INTERVAL_MS * 6,
       version,
       uptimeSeconds: Math.round((Date.now() - startedAt) / 1000),
       receivers: supervisor.receiverCount,
@@ -217,6 +237,7 @@ async function main(): Promise<void> {
     stopping = true;
     logger.info(`Stopping (${signal})`);
     clearInterval(interval);
+    clearInterval(guardTimer);
     if (reconcileTimer) clearTimeout(reconcileTimer);
     discovery.stop();
     ytdlp.stop();

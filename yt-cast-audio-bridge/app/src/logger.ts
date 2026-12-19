@@ -55,18 +55,63 @@ export function consoleSink(entry: LogEntry): void {
   (entry.level === 'ERROR' || entry.level === 'WARN' ? process.stderr : process.stdout).write(line);
 }
 
-export function createLogger(options: { level: LogLevel; scope?: string; sinks?: LogSink[] }): Logger {
+/** Longest message that is written; stack traces of the libraries run to many lines. */
+const MAX_MESSAGE_LENGTH = 1500;
+
+export interface ThrottleOptions {
+  windowMs?: number;
+  /** Lines of the same kind written per window. */
+  perKind?: number;
+  /** Lines written per window altogether. */
+  total?: number;
+  now?: () => number;
+}
+
+/**
+ * Keeps one repeating problem from flooding the log: each kind of message is
+ * written a few times per window, the rest is only counted and summed up later.
+ */
+export function throttleSink(sink: LogSink, options: ThrottleOptions = {}): LogSink {
+  const { windowMs = 60_000, perKind = 5, total = 300, now = Date.now } = options;
+  const kinds = new Map<string, number>();
+  let windowStart = now();
+  let written = 0;
+  let suppressed = 0;
+  return (entry) => {
+    if (now() - windowStart >= windowMs) {
+      if (suppressed) sink({ time: entry.time, level: 'WARN', scope: 'bridge', message: `${suppressed} repeated log lines were left out` });
+      kinds.clear();
+      windowStart = now();
+      written = 0;
+      suppressed = 0;
+    }
+    // Numbers (ids, attempt counts, ports) do not make a message a different one.
+    const kind = `${entry.level} ${entry.scope} ${(entry.message.split('\n', 1)[0] ?? '').replace(/\d+/g, '#').slice(0, 160)}`;
+    const count = (kinds.get(kind) ?? 0) + 1;
+    if (count > perKind || written >= total) {
+      suppressed += 1;
+      if (kinds.has(kind)) kinds.set(kind, count);
+      return;
+    }
+    kinds.set(kind, count);
+    written += 1;
+    sink(entry);
+  };
+}
+
+export function createLogger(options: { level: LogLevel; scope?: string; sinks?: LogSink[]; onError?: () => void }): Logger {
   const threshold = LOG_LEVELS.indexOf(options.level);
   const sinks = options.sinks ?? [consoleSink];
 
   const make = (scope: string): Logger => {
     const log = (level: LogLevel, message: string, detail?: unknown): void => {
       if (LOG_LEVELS.indexOf(level) > threshold) return;
+      if (level === 'ERROR') options.onError?.();
       const entry: LogEntry = {
         time: new Date().toISOString(),
         level,
         scope,
-        message: redactSecrets(message + formatDetail(detail)),
+        message: redactSecrets(message + formatDetail(detail)).slice(0, MAX_MESSAGE_LENGTH),
       };
       for (const sink of sinks) sink(entry);
     };

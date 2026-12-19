@@ -9,6 +9,7 @@ plays the audio of the video on the real speaker and keeps the YouTube app in sy
 next/previous, seek, pause and volume all work.
 
 - Slug: `yt_cast_audio_bridge`
+- Keep the add-on's **Watchdog** switched on: it restarts the add-on if the health check reports a runaway.
 - Usage and options: [DOCS.md](./DOCS.md)
 - Changes: [CHANGELOG.md](./CHANGELOG.md)
 - Problems: [../docs/troubleshooting.md](../docs/troubleshooting.md)

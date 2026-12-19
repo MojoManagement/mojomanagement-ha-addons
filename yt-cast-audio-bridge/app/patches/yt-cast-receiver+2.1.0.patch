@@ -1,0 +1,548 @@
+diff --git a/node_modules/yt-cast-receiver/dist/lib/app/PairingCodeRequestService.js b/node_modules/yt-cast-receiver/dist/lib/app/PairingCodeRequestService.js
+index 1b81a0f..381c726 100644
+--- a/node_modules/yt-cast-receiver/dist/lib/app/PairingCodeRequestService.js
++++ b/node_modules/yt-cast-receiver/dist/lib/app/PairingCodeRequestService.js
+@@ -114,13 +114,18 @@ _PairingCodeRequestService_screen = new WeakMap(), _PairingCodeRequestService_bi
+         this.emit('request');
+         response = await fetch(url, {
+             method: 'POST',
+-            body: params
++            body: params,
++            signal: AbortSignal.timeout(15000)
+         });
+     }
+     catch (err) {
+         error = new ConnectionError('Connection error in fetching pairing code', url, err);
+         response = null;
+     }
++    if (__classPrivateFieldGet(this, _PairingCodeRequestService_status, "f") === STATUSES.STOPPED) {
++        await response?.body?.cancel().catch(() => undefined);
++        return;
++    }
+     if (response) {
+         try {
+             const code = await response.text();
+diff --git a/node_modules/yt-cast-receiver/dist/lib/app/RPCConnection.js b/node_modules/yt-cast-receiver/dist/lib/app/RPCConnection.js
+index dbad7a2..3bfc0a3 100644
+--- a/node_modules/yt-cast-receiver/dist/lib/app/RPCConnection.js
++++ b/node_modules/yt-cast-receiver/dist/lib/app/RPCConnection.js
+@@ -16,6 +16,7 @@ import { Readable } from 'stream';
+ import Message from './Message.js';
+ import { AbortError, BadResponseError, ConnectionError } from '../utils/Errors.js';
+ import { URLS } from '../Constants.js';
++import { LIMITS, backoffMs, pause } from '../utils/Limits.js';
+ const MAX_RETRIES = 3;
+ /**
+  * @internal
+@@ -40,6 +41,11 @@ class RPCConnection extends EventEmitter {
+         __classPrivateFieldSet(this, _RPCConnection_status, 'disconnected', "f");
+         __classPrivateFieldSet(this, _RPCConnection_abortController, null, "f");
+         __classPrivateFieldSet(this, _RPCConnection_reader, null, "f");
++        // Bridge patch: `closed` stops retries and pauses; `body` identifies the current long poll.
++        this.closed = new AbortController();
++        this.body = null;
++        this.connectedAt = 0;
++        this.shortPolls = 0;
+     }
+     async connect() {
+         if (__classPrivateFieldGet(this, _RPCConnection_status, "f") === 'disconnected') {
+@@ -47,6 +53,9 @@ class RPCConnection extends EventEmitter {
+         }
+     }
+     close() {
++        this.closed.abort();
++        __classPrivateFieldGet(this, _RPCConnection_abortController, "f")?.abort();
++        this.body = null;
+         if (__classPrivateFieldGet(this, _RPCConnection_status, "f") === 'connected' || __classPrivateFieldGet(this, _RPCConnection_status, "f") === 'connecting' || __classPrivateFieldGet(this, _RPCConnection_status, "f") === 'reconnecting') {
+             __classPrivateFieldGet(this, _RPCConnection_logger, "f").debug('[yt-cast-receiver] Closing RPC connection...');
+             __classPrivateFieldSet(this, _RPCConnection_status, 'disconnecting', "f");
+@@ -64,13 +73,19 @@ class RPCConnection extends EventEmitter {
+     }
+ }
+ _RPCConnection_bindParams = new WeakMap(), _RPCConnection_logger = new WeakMap(), _RPCConnection_status = new WeakMap(), _RPCConnection_abortController = new WeakMap(), _RPCConnection_reader = new WeakMap(), _RPCConnection_instances = new WeakSet(), _RPCConnection_doConnect = async function _RPCConnection_doConnect(isReconnect = false, retry = 0) {
++    if (this.closed.signal.aborted) {
++        throw new AbortError('RPC connection closed', URLS.BIND);
++    }
+     __classPrivateFieldSet(this, _RPCConnection_status, isReconnect ? 'reconnecting' : 'connecting', "f");
+     const url = `${URLS.BIND}?${__classPrivateFieldGet(this, _RPCConnection_bindParams, "f").toQueryString('rpc')}`;
+     __classPrivateFieldGet(this, _RPCConnection_logger, "f").debug(`[yt-cast-receiver] Connecting to RPC URL: ${url}`);
+     __classPrivateFieldSet(this, _RPCConnection_abortController, new AbortController(), "f");
+     let response;
++    // The timeout covers only the response headers; the body is the long poll.
++    const controller = __classPrivateFieldGet(this, _RPCConnection_abortController, "f");
++    const timeout = setTimeout(() => controller.abort(new DOMException('No answer', 'TimeoutError')), LIMITS.requestTimeoutMs);
+     try {
+-        response = await fetch(url, { signal: __classPrivateFieldGet(this, _RPCConnection_abortController, "f").signal });
++        response = await fetch(url, { signal: controller.signal });
+     }
+     catch (error) {
+         if (error.name === 'AbortError') {
+@@ -80,7 +95,7 @@ _RPCConnection_bindParams = new WeakMap(), _RPCConnection_logger = new WeakMap()
+         }
+         __classPrivateFieldGet(this, _RPCConnection_logger, "f").error('[yt-cast-receiver] RPC connection error:', error);
+         retry++;
+-        if (retry <= MAX_RETRIES) {
++        if (retry <= MAX_RETRIES && await pause(backoffMs(retry), this.closed.signal)) {
+             __classPrivateFieldGet(this, _RPCConnection_logger, "f").error(`[yt-cast-receiver] Retrying ${retry} / ${MAX_RETRIES}`);
+             return await __classPrivateFieldGet(this, _RPCConnection_instances, "m", _RPCConnection_doConnect).call(this, isReconnect, retry);
+         }
+@@ -89,7 +104,8 @@ _RPCConnection_bindParams = new WeakMap(), _RPCConnection_logger = new WeakMap()
+         throw new ConnectionError('RPC connection error', url, error);
+     }
+     finally {
+-        __classPrivateFieldSet(this, _RPCConnection_abortController, null, "f");
++        // The controller is kept: aborting it later also ends the long poll.
++        clearTimeout(timeout);
+     }
+     if (response.ok && response.body) {
+         __classPrivateFieldGet(this, _RPCConnection_logger, "f").debug('[yt-cast-receiver] RPC connection established.');
+@@ -99,8 +115,18 @@ _RPCConnection_bindParams = new WeakMap(), _RPCConnection_logger = new WeakMap()
+             encoding: 'utf8',
+             skipEmptyLines: true
+         }), "f");
++        this.body = readable;
++        this.connectedAt = Date.now();
++        // Events of an older long poll must not touch the current one.
++        const ended = () => {
++            if (this.body !== readable) {
++                return;
++            }
++            this.body = null;
++            __classPrivateFieldGet(this, _RPCConnection_instances, "m", _RPCConnection_handleDisconnect).call(this);
++        };
+         __classPrivateFieldGet(this, _RPCConnection_reader, "f").on('line', (line) => {
+-            if (__classPrivateFieldGet(this, _RPCConnection_status, "f") === 'connected') {
++            if (this.body === readable && __classPrivateFieldGet(this, _RPCConnection_status, "f") === 'connected') {
+                 const messages = Message.parseIncoming(line);
+                 if (messages.length > 0) {
+                     this.emit('messages', messages);
+@@ -108,16 +134,27 @@ _RPCConnection_bindParams = new WeakMap(), _RPCConnection_logger = new WeakMap()
+             }
+         });
+         __classPrivateFieldGet(this, _RPCConnection_reader, "f").on('error', (error) => {
+-            __classPrivateFieldGet(this, _RPCConnection_logger, "f").error('[yt-cast-receiver] RPC connection reader error:', error);
++            if (this.body !== readable) {
++                return;
++            }
++            __classPrivateFieldGet(this, _RPCConnection_logger, "f").warn('[yt-cast-receiver] RPC connection reader error:', error.message);
+             // Force disconnect
+             readable.destroy();
+-            __classPrivateFieldGet(this, _RPCConnection_instances, "m", _RPCConnection_handleDisconnect).call(this);
++            ended();
++        });
++        __classPrivateFieldGet(this, _RPCConnection_reader, "f").on('end', ended);
++        readable.on('end', ended);
++        // A dropped connection surfaces here; unhandled it would be an uncaught exception.
++        readable.on('error', (error) => {
++            if (this.body === readable) {
++                __classPrivateFieldGet(this, _RPCConnection_logger, "f").warn('[yt-cast-receiver] RPC connection lost:', error.message);
++                ended();
++            }
+         });
+-        __classPrivateFieldGet(this, _RPCConnection_reader, "f").on('end', __classPrivateFieldGet(this, _RPCConnection_instances, "m", _RPCConnection_handleDisconnect).bind(this));
+-        readable.on('end', __classPrivateFieldGet(this, _RPCConnection_instances, "m", _RPCConnection_handleDisconnect).bind(this));
+         return;
+     }
+     __classPrivateFieldSet(this, _RPCConnection_status, 'disconnected', "f");
++    await response.body?.cancel().catch(() => undefined);
+     throw new BadResponseError('RPC connection request returned bad response', url, response);
+ }, _RPCConnection_handleDisconnect = function _RPCConnection_handleDisconnect() {
+     if (__classPrivateFieldGet(this, _RPCConnection_status, "f") === 'disconnected') {
+@@ -133,12 +170,24 @@ _RPCConnection_bindParams = new WeakMap(), _RPCConnection_logger = new WeakMap()
+     if (prevStatus === 'connected') {
+         // Disconnected by remote end or reader error - reconnect.
+         __classPrivateFieldGet(this, _RPCConnection_logger, "f").debug('[yt-cast-receiver] RPC connection disconnected. Reconnecting...');
++        this.shortPolls = Date.now() - this.connectedAt < LIMITS.stablePollMs ? this.shortPolls + 1 : 0;
+         void (async () => {
+             try {
++                if (this.shortPolls > LIMITS.maxAttempts) {
++                    throw new ConnectionError(`RPC connection ended ${this.shortPolls} times in a row right away`, URLS.BIND);
++                }
++                if (this.shortPolls > 0 && !(await pause(backoffMs(this.shortPolls), this.closed.signal))) {
++                    return;
++                }
++                if (this.closed.signal.aborted) {
++                    return;
++                }
+                 await __classPrivateFieldGet(this, _RPCConnection_instances, "m", _RPCConnection_doConnect).call(this, true);
+             }
+             catch (error) {
+-                this.emit('terminate', error);
++                if (!this.closed.signal.aborted) {
++                    this.emit('terminate', error);
++                }
+             }
+         })();
+     }
+diff --git a/node_modules/yt-cast-receiver/dist/lib/app/Session.js b/node_modules/yt-cast-receiver/dist/lib/app/Session.js
+index b80b447..8159c8c 100644
+--- a/node_modules/yt-cast-receiver/dist/lib/app/Session.js
++++ b/node_modules/yt-cast-receiver/dist/lib/app/Session.js
+@@ -19,6 +19,7 @@ import RPCConnection from './RPCConnection.js';
+ import PairingCodeRequestService from './PairingCodeRequestService.js';
+ import { BadResponseError, ConnectionError, DataError, IncompleteAPIDataError, SessionError } from '../utils/Errors.js';
+ import { CLIENTS, STATUSES, URLS } from '../Constants.js';
++import { LIMITS, backoffMs, pause } from '../utils/Limits.js';
+ /**
+  * @internal
+  *
+@@ -85,6 +86,55 @@ class Session extends EventEmitter {
+         __classPrivateFieldSet(this, _Session_loungeTokenRefreshTimer, null, "f");
+         __classPrivateFieldSet(this, _Session_pairingCodeRequestService, new PairingCodeRequestService(__classPrivateFieldGet(this, _Session_screen, "f"), __classPrivateFieldGet(this, _Session_bindParams, "f")), "f");
+         __classPrivateFieldSet(this, _Session_status, STATUSES.STOPPED, "f");
++        // Bridge patch: everything belonging to one life of the session ends with `abort`.
++        this.abort = new AbortController();
++        this.refreshing = null;
++        this.failures = 0;
++        this.upSince = 0;
++        this.inFlight = 0;
++    }
++    /** Bridge patch: every request is bounded in number and time and aborted with the session. */
++    async request(url, init = {}) {
++        if (this.inFlight >= LIMITS.maxInFlight) {
++            throw new Error(`Too many concurrent lounge requests (${this.inFlight})`);
++        }
++        this.inFlight++;
++        try {
++            const signal = AbortSignal.any([this.abort.signal, AbortSignal.timeout(LIMITS.requestTimeoutMs)]);
++            const response = await fetch(url, { ...init, signal });
++            // Read the body here so that no connection stays open behind the caller's back.
++            const body = await response.arrayBuffer();
++            return new Response(response.status === 204 || response.status === 304 ? null : body, { status: response.status, statusText: response.statusText, headers: response.headers });
++        }
++        finally {
++            this.inFlight--;
++        }
++    }
++    /** Bridge patch: closes the long poll, if any. */
++    closeRPC() {
++        const rpc = __classPrivateFieldGet(this, _Session_rpcConnection, "f");
++        if (rpc) {
++            __classPrivateFieldSet(this, _Session_rpcConnection, null, "f");
++            rpc.removeAllListeners();
++            rpc.close();
++        }
++    }
++    /** Bridge patch: only one refresh at a time, paced, and given up after `maxAttempts`. */
++    refresh() {
++        const status = __classPrivateFieldGet(this, _Session_status, "f");
++        if (status !== STATUSES.RUNNING && status !== 'refreshing') {
++            return Promise.resolve();
++        }
++        if (!this.refreshing) {
++            const running = __classPrivateFieldGet(this, _Session_instances, "m", _Session_refreshLoungeToken).call(this)
++                .finally(() => {
++                if (this.refreshing === running) {
++                    this.refreshing = null;
++                }
++            });
++            this.refreshing = running;
++        }
++        return this.refreshing;
+     }
+     async begin() {
+         const isRefreshing = __classPrivateFieldGet(this, _Session_status, "f") === 'refreshing';
+@@ -114,6 +164,7 @@ class Session extends EventEmitter {
+         // 3. With `Screen` and `LoungeToken`, obtain session-specific params.
+         // 4. Finally, with all the above info, create `RPCConnection` to receive remote messages.
+         let error;
++        const { signal } = this.abort;
+         try {
+             __classPrivateFieldSet(this, _Session_ofs, 0, "f");
+             if (!__classPrivateFieldGet(this, _Session_screen, "f").id) {
+@@ -134,19 +185,21 @@ class Session extends EventEmitter {
+                 loungeToken = await __classPrivateFieldGet(this, _Session_instances, "m", _Session_getLoungeToken).call(this);
+             }
+             __classPrivateFieldGet(this, _Session_bindParams, "f").updateWithLoungeToken(loungeToken);
++            signal.throwIfAborted();
+             // Refresh `LoungeToken` upon its expiry
+             __classPrivateFieldGet(this, _Session_instances, "m", _Session_clearLoungeTokenRefreshTimer).call(this);
+             __classPrivateFieldSet(this, _Session_loungeTokenRefreshTimer, setTimeout(() => {
+                 void (async () => {
+                     try {
+-                        await __classPrivateFieldGet(this, _Session_instances, "m", _Session_refreshLoungeToken).call(this);
++                        await this.refresh();
+                     }
+                     catch (error) {
+                         // Session must end if `LoungeToken` can't be obtained
+                         this.end(error).catch((error) => __classPrivateFieldGet(this, _Session_logger, "f").error('[yt-cast-receiver] Caught error ending session:', error));
+                     }
+                 })();
+-            }, loungeToken.refreshIntervalInMillis || 1123200000), "f"); // Fallback to 13 days
++            // A delay beyond 2^31 ms would fire at once, again and again.
++            }, Math.min(loungeToken.refreshIntervalInMillis || 1123200000, 2147483647)), "f"); // Fallback to 13 days
+             const initSessionMessages = await __classPrivateFieldGet(this, _Session_instances, "m", _Session_getInitSessionMessages).call(this);
+             for (const cmd of initSessionMessages) {
+                 if (cmd.name === 'c' || cmd.name === 'S') {
+@@ -170,7 +223,8 @@ class Session extends EventEmitter {
+         catch (err) {
+             error = new SessionError(`(${__classPrivateFieldGet(this, _Session_client, "f").name}) Failed to establish session`, err);
+         }
+-        if (!error) {
++        if (!error && !signal.aborted) {
++            this.closeRPC();
+             __classPrivateFieldSet(this, _Session_rpcConnection, new RPCConnection({
+                 bindParams: __classPrivateFieldGet(this, _Session_bindParams, "f"),
+                 logger: __classPrivateFieldGet(this, _Session_logger, "f")
+@@ -178,7 +232,7 @@ class Session extends EventEmitter {
+             __classPrivateFieldGet(this, _Session_rpcConnection, "f").on('messages', __classPrivateFieldGet(this, _Session_instances, "m", _Session_handleMessage).bind(this));
+             __classPrivateFieldGet(this, _Session_rpcConnection, "f").on('terminate', (error) => {
+                 __classPrivateFieldGet(this, _Session_logger, "f").error(`[yt-cast-receiver] (${__classPrivateFieldGet(this, _Session_client, "f").name}) RPC connection terminated due to error:`, error);
+-                __classPrivateFieldGet(this, _Session_instances, "m", _Session_refreshLoungeToken).call(this).catch((error) => __classPrivateFieldGet(this, _Session_logger, "f").error('[yt-cast-receiver] Caught error refreshing lounge token:', error));
++                this.refresh().catch((error) => this.end(error).catch((error) => __classPrivateFieldGet(this, _Session_logger, "f").error('[yt-cast-receiver] Caught error ending session:', error)));
+             });
+             try {
+                 await __classPrivateFieldGet(this, _Session_rpcConnection, "f").connect();
+@@ -191,25 +245,20 @@ class Session extends EventEmitter {
+                 error = new SessionError(`(${__classPrivateFieldGet(this, _Session_client, "f").name}) Failed to establish session`, err);
+             }
+         }
++        if (signal.aborted) {
++            throw new SessionError(`(${__classPrivateFieldGet(this, _Session_client, "f").name}) Session ended while starting`, error);
++        }
++        if (!error) {
++            this.upSince = Date.now();
++        }
+         if (error) {
+-            // Refreshing happens internally, so we need to emit the error instead of
+-            // Throwing it (i.e. don't pass it to `end()`).
+-            if (isRefreshing) {
+-                this.end(error).catch((error) => __classPrivateFieldGet(this, _Session_logger, "f").error('[yt-cast-receiver] Caught error ending session:', error));
+-                ;
+-            }
+-            else {
+-                try {
+-                    this.end().catch((error) => __classPrivateFieldGet(this, _Session_logger, "f").error('[yt-cast-receiver] Caught error ending session:', error));
+-                    ;
+-                }
+-                catch (_error) {
+-                    // Do nothing - we're quitting anyway.
+-                }
+-                throw error;
++            // A refresh retries (see `refresh()`); a first start ends the session.
++            if (!isRefreshing) {
++                this.end().catch((error) => __classPrivateFieldGet(this, _Session_logger, "f").error('[yt-cast-receiver] Caught error ending session:', error));
+             }
++            throw error;
+         }
+-        else if (__classPrivateFieldGet(this, _Session_dataStore, "f")) {
++        if (__classPrivateFieldGet(this, _Session_dataStore, "f")) {
+             // Session started successfully - store MDX context.
+             const mdxContext = __classPrivateFieldGet(this, _Session_instances, "a", _Session_mdxContext_get);
+             __classPrivateFieldGet(this, _Session_logger, "f").debug(`[yt-cast-receiver] (${__classPrivateFieldGet(this, _Session_client, "f").name}) Saving MDX context to data store:`, mdxContext);
+@@ -223,23 +272,24 @@ class Session extends EventEmitter {
+             return;
+         }
+         __classPrivateFieldSet(this, _Session_status, STATUSES.STOPPING, "f");
++        // Abort pending requests and retries; the farewell below uses a fresh controller.
++        this.abort.abort();
++        this.abort = new AbortController();
++        this.refreshing = null;
++        this.failures = 0;
+         try {
++            __classPrivateFieldGet(this, _Session_instances, "m", _Session_clearLoungeTokenRefreshTimer).call(this);
+             __classPrivateFieldGet(this, _Session_pairingCodeRequestService, "f").stop();
+-            if (__classPrivateFieldGet(this, _Session_rpcConnection, "f")) {
+-                __classPrivateFieldGet(this, _Session_rpcConnection, "f").removeAllListeners();
+-                __classPrivateFieldGet(this, _Session_rpcConnection, "f").close();
+-            }
++            this.closeRPC();
+             __classPrivateFieldGet(this, _Session_taskQueue, "f").clear();
++            __classPrivateFieldGet(this, _Session_taskQueue, "f").setAutoStart(true);
+             __classPrivateFieldGet(this, _Session_instances, "m", _Session_clearDeferredMessages).call(this);
+-            try {
+-                await this.sendMessage(new Message.LoungeScreenDisconnected());
+-                __classPrivateFieldGet(this, _Session_taskQueue, "f").start() // In case stopped elsewhere (e.g. `#refreshLoungeToken()`)
+-                    .catch((error) => __classPrivateFieldGet(this, _Session_logger, "f").error('[yt-cast-receiver] Caught error starting task queue:', error));
+-            }
+-            catch (_error) {
+-                // `sendMessage()` should work when status is 'running'.
+-                // But otherwise there is no guarantee that current state is valid to allow
+-                // Message to be sent successfully.
++            // Say goodbye once, directly: through the queue a failure would refresh, and so revive, the session.
++            const params = __classPrivateFieldGet(this, _Session_bindParams, "f");
++            if (params.SID && params.gsessionid && params.loungeIdToken) {
++                await new Promise((resolve, reject) => {
++                    __classPrivateFieldGet(this, _Session_instances, "m", _Session_doSendMessage).call(this, new Message.LoungeScreenDisconnected(), resolve, reject).catch(reject);
++                }).catch((error) => __classPrivateFieldGet(this, _Session_logger, "f").debug('[yt-cast-receiver] Could not say goodbye:', error));
+             }
+         }
+         catch (err) {
+@@ -285,7 +335,7 @@ class Session extends EventEmitter {
+         const url = URLS.REGISTER_PAIRING_CODE;
+         let response;
+         try {
+-            response = await fetch(url, {
++            response = await this.request(url, {
+                 method: 'POST',
+                 body: params
+             });
+@@ -351,25 +401,43 @@ class Session extends EventEmitter {
+     }
+ }
+ _Session_client = new WeakMap(), _Session_screen = new WeakMap(), _Session_bindParams = new WeakMap(), _Session_rpcConnection = new WeakMap(), _Session_ofs = new WeakMap(), _Session_dataStore = new WeakMap(), _Session_logger = new WeakMap(), _Session_taskQueue = new WeakMap(), _Session_deferredMessages = new WeakMap(), _Session_loungeTokenRefreshTimer = new WeakMap(), _Session_pairingCodeRequestService = new WeakMap(), _Session_status = new WeakMap(), _Session_instances = new WeakSet(), _Session_refreshLoungeToken = async function _Session_refreshLoungeToken() {
++    const { signal } = this.abort;
+     __classPrivateFieldSet(this, _Session_status, 'refreshing', "f");
+     __classPrivateFieldGet(this, _Session_logger, "f").debug(`[yt-cast-receiver] (${__classPrivateFieldGet(this, _Session_client, "f").name}) Refreshing lounge token...`);
+     __classPrivateFieldGet(this, _Session_instances, "m", _Session_clearLoungeTokenRefreshTimer).call(this);
+-    const oldRPC = __classPrivateFieldGet(this, _Session_rpcConnection, "f");
+     __classPrivateFieldGet(this, _Session_taskQueue, "f").setAutoStart(false);
+     __classPrivateFieldGet(this, _Session_taskQueue, "f").stop();
+     const pairingCodeRequestServiceStatus = __classPrivateFieldGet(this, _Session_pairingCodeRequestService, "f").status;
+     __classPrivateFieldGet(this, _Session_pairingCodeRequestService, "f").stop();
+-    __classPrivateFieldGet(this, _Session_bindParams, "f").reset();
+-    try {
+-        await this.begin();
+-    }
+-    catch (error) {
+-        throw new SessionError(`(${__classPrivateFieldGet(this, _Session_client, "f").name}) Error while refreshing lounge token`, error);
++    this.closeRPC();
++    if (Date.now() - this.upSince >= LIMITS.stableSessionMs) {
++        this.failures = 0;
++    }
++    for (;;) {
++        this.failures++;
++        if (this.failures > LIMITS.maxAttempts) {
++            throw new SessionError(`(${__classPrivateFieldGet(this, _Session_client, "f").name}) Giving up after ${LIMITS.maxAttempts} reconnect attempts`);
++        }
++        if (this.failures > 1 && !(await pause(backoffMs(this.failures - 1), signal))) {
++            return;
++        }
++        if (signal.aborted) {
++            return;
++        }
++        __classPrivateFieldGet(this, _Session_bindParams, "f").reset();
++        try {
++            await this.begin();
++            break;
++        }
++        catch (error) {
++            if (signal.aborted) {
++                return;
++            }
++            __classPrivateFieldGet(this, _Session_logger, "f").warn(`[yt-cast-receiver] (${__classPrivateFieldGet(this, _Session_client, "f").name}) Reconnect attempt ${this.failures} failed:`, error.message);
++        }
+     }
+-    finally {
+-        __classPrivateFieldGet(this, _Session_logger, "f").debug(`[yt-cast-receiver] (${__classPrivateFieldGet(this, _Session_client, "f").name}) Closing old RPC connection...`);
+-        oldRPC.removeAllListeners();
+-        oldRPC.close();
++    if (signal.aborted) {
++        return;
+     }
+     if (pairingCodeRequestServiceStatus === STATUSES.RUNNING) {
+         __classPrivateFieldGet(this, _Session_pairingCodeRequestService, "f").start();
+@@ -402,7 +470,7 @@ _Session_client = new WeakMap(), _Session_screen = new WeakMap(), _Session_bindP
+     const url = URLS.GENERATE_SCREEN_ID;
+     let response;
+     try {
+-        response = await fetch(url);
++        response = await this.request(url);
+     }
+     catch (error) {
+         throw new ConnectionError(`(${__classPrivateFieldGet(this, _Session_client, "f").name}) Connection error in generating screen Id`, url, error);
+@@ -425,7 +493,7 @@ _Session_client = new WeakMap(), _Session_screen = new WeakMap(), _Session_bindP
+     });
+     let response;
+     try {
+-        response = await fetch(URLS.GET_LOUNGE_TOKEN_BATCH, {
++        response = await this.request(URLS.GET_LOUNGE_TOKEN_BATCH, {
+             method: 'POST',
+             body: params
+         });
+@@ -445,7 +513,7 @@ _Session_client = new WeakMap(), _Session_screen = new WeakMap(), _Session_bindP
+     const url = `${URLS.BIND}?${__classPrivateFieldGet(this, _Session_bindParams, "f").toQueryString('initSession')}`;
+     let response;
+     try {
+-        response = await fetch(url, {
++        response = await this.request(url, {
+             method: 'POST',
+             body: new URLSearchParams({ count: '0' })
+         });
+@@ -471,6 +539,12 @@ _Session_client = new WeakMap(), _Session_screen = new WeakMap(), _Session_bindP
+         },
+         onError: (task, error) => {
+             const smTask = task;
++            const status = __classPrivateFieldGet(this, _Session_status, "f");
++            if (status !== STATUSES.RUNNING && status !== 'refreshing') {
++                // Nothing to repair for a session that is not up (any more).
++                smTask.cancel();
++                return;
++            }
+             __classPrivateFieldGet(this, _Session_logger, "f").error(`[yt-cast-receiver] (${this.client.name}) Error occurred in SendMessageTask:`, smTask.message, error);
+             // Retry task after refreshToken, but if it fails again then we would have to end session.
+             smTask.onError = (task, error) => {
+@@ -478,12 +552,7 @@ _Session_client = new WeakMap(), _Session_screen = new WeakMap(), _Session_bindP
+             };
+             __classPrivateFieldGet(this, _Session_taskQueue, "f").unshift(smTask);
+             __classPrivateFieldGet(this, _Session_logger, "f").debug(`[yt-cast-receiver] (${__classPrivateFieldGet(this, _Session_client, "f").name}) Retry task after refreshing lounge token...`);
+-            try {
+-                __classPrivateFieldGet(this, _Session_instances, "m", _Session_refreshLoungeToken).call(this).catch((error) => __classPrivateFieldGet(this, _Session_logger, "f").error('[yt-cast-receiver] Caught error refreshing lounge token:', error));
+-            }
+-            catch (err) {
+-                this.end(err).catch((error) => __classPrivateFieldGet(this, _Session_logger, "f").error('[yt-cast-receiver] Caught error ending session:', error));
+-            }
++            this.refresh().catch((error) => this.end(error).catch((error) => __classPrivateFieldGet(this, _Session_logger, "f").error('[yt-cast-receiver] Caught error ending session:', error)));
+         }
+     });
+ }, _Session_doSendMessage = async function _Session_doSendMessage(sc, resolve, reject) {
+@@ -494,7 +563,7 @@ _Session_client = new WeakMap(), _Session_screen = new WeakMap(), _Session_bindP
+     __classPrivateFieldGet(this, _Session_logger, "f").debug(`[yt-cast-receiver] ${AID ? `(AID: ${AID}) ` : ''}(${__classPrivateFieldGet(this, _Session_client, "f").name}) Sending ${debugMsgNameStr} with payload:`, postData);
+     let response;
+     try {
+-        response = await fetch(url, {
++        response = await this.request(url, {
+             method: 'POST',
+             body: new URLSearchParams(postData)
+         });
+@@ -506,6 +575,7 @@ _Session_client = new WeakMap(), _Session_screen = new WeakMap(), _Session_bindP
+     }
+     if (response.ok) {
+         resolve(true);
++        return;
+     }
+     reject(new BadResponseError(`(${__classPrivateFieldGet(this, _Session_client, "f").name}) Bad response received for ${debugMsgNameStr}${AID ? ` (AID: ${AID})` : ''}`, url, response));
+ }, _Session_getSendMessagePayload = function _Session_getSendMessagePayload(sc) {
+diff --git a/node_modules/yt-cast-receiver/dist/lib/utils/Limits.js b/node_modules/yt-cast-receiver/dist/lib/utils/Limits.js
+new file mode 100644
+index 0000000..c48bfef
+--- /dev/null
++++ b/node_modules/yt-cast-receiver/dist/lib/utils/Limits.js
+@@ -0,0 +1,37 @@
++// Added by yt-cast-audio-bridge: bounds for every connection to the YouTube lounge API.
++export const LIMITS = {
++    /** A request that gets no answer is aborted after this long. */
++    requestTimeoutMs: 15000,
++    /** First reconnect delay; doubles per attempt, with jitter. */
++    baseDelayMs: 1000,
++    maxDelayMs: 5 * 60000,
++    /** A session that lasted this long counts as healthy again. */
++    stableSessionMs: 60000,
++    /** A long poll that lasted this long counts as healthy. */
++    stablePollMs: 10000,
++    /** Failures in a row before the session gives up (circuit breaker). */
++    maxAttempts: 6,
++    /** Concurrent requests per session, not counting its one long poll. */
++    maxInFlight: 4
++};
++/** Exponential backoff with jitter. `attempt` starts at 1. */
++export function backoffMs(attempt) {
++    const delay = Math.min(LIMITS.maxDelayMs, LIMITS.baseDelayMs * 2 ** Math.min(attempt - 1, 20));
++    return Math.round(delay / 2 + Math.random() * delay / 2);
++}
++/** Resolves true after `ms`, or false as soon as `signal` aborts. */
++export function pause(ms, signal) {
++    return new Promise((resolve) => {
++        if (signal.aborted) {
++            resolve(false);
++            return;
++        }
++        const done = () => {
++            clearTimeout(timer);
++            signal.removeEventListener('abort', done);
++            resolve(!signal.aborted);
++        };
++        const timer = setTimeout(done, ms);
++        signal.addEventListener('abort', done);
++    });
++}

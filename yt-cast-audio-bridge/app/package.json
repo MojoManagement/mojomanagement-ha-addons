@@ -1,6 +1,6 @@
 {
   "name": "yt-cast-audio-bridge",
-  "version": "1.0.4",
+  "version": "1.1.0",
   "description": "Virtual YouTube receivers that forward playback to Cast audio devices.",
   "type": "module",
   "private": true,
@@ -9,6 +9,7 @@
     "node": ">=22.12.0"
   },
   "scripts": {
+    "postinstall": "patch-package --error-on-fail",
     "build": "tsc -p tsconfig.build.json",
     "start": "npm run build && node --env-file-if-exists=.env dist/main.js",
     "typecheck": "tsc -p tsconfig.json --noEmit",
@@ -27,6 +28,7 @@
     "@eslint/js": "^9.20.0",
     "@types/node": "^22.13.0",
     "eslint": "^9.20.0",
+    "patch-package": "8.0.1",
     "typescript": "^5.8.0",
     "typescript-eslint": "^8.24.0"
   },

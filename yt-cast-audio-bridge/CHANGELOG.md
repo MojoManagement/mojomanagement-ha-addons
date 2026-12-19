@@ -4,6 +4,17 @@
 
 - _No changes yet._
 
+## 1.1.0
+
+Fixes a runaway reconnect loop that could open hundreds of connections to YouTube, use more than a full CPU core and write tens of thousands of log lines per hour. It started when a connection to YouTube failed (for example while the network was not up yet).
+
+- The cause is in the receiver library `yt-cast-receiver` 2.1.0 (no newer release fixes it); the add-on now ships a patch for it (`app/patches/`). A session that is ending no longer revives itself, only one reconnect runs at a time, and the previous connection is always closed. A dropped connection no longer ends as an uncaught error.
+- Every request to YouTube is aborted when its session ends, times out after 15 s, and each session has at most four requests in flight besides its one long poll.
+- Reconnects wait longer each time (with jitter). After six failures in a row the receiver is stopped and created anew, with pauses growing up to five minutes.
+- A message that keeps repeating is written a few times per minute; the rest is only counted.
+- `/healthz` reports unhealthy when open connections, error rate or CPU stay far above normal, so the watchdog restarts the add-on.
+- No configuration changes.
+
 ## 1.0.4
 
 - The log line for each started track now shows how long the YouTube lookup and the speaker took, for example `Playing "..." (lookup 3.4 s, speaker 2.1 s)`.

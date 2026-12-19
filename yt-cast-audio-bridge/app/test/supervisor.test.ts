@@ -229,3 +229,34 @@ test('a TV code is only available for speakers that are offered', async () => {
     await t.cleanup();
   }
 });
+
+test('a receiver that keeps dying is recreated with ever longer pauses, up to five minutes', async () => {
+  const t = await setup();
+  try {
+    t.registry.upsert(speaker('1'));
+    await t.supervisor.reconcile();
+    const pauses = [5, 10, 20, 40, 80, 160, 300, 300];
+    for (const [round, seconds] of pauses.entries()) {
+      t.created.at(-1)!.terminated?.('reconnect circuit breaker');
+      await t.supervisor.reconcile();
+      t.advance(seconds * 800 - 1000);
+      t.registry.upsert(speaker('1'));
+      await t.supervisor.reconcile();
+      assert.equal(t.created.length, round + 1, `restarted too early in round ${round + 1}`);
+      t.advance(seconds * 200 + 2000);
+      t.registry.upsert(speaker('1'));
+      await t.supervisor.reconcile();
+      assert.equal(t.created.length, round + 2, `not restarted in round ${round + 1}`);
+    }
+    // After ten stable minutes the next failure starts over with the short pause.
+    t.advance(11 * 60_000);
+    t.registry.upsert(speaker('1'));
+    t.created.at(-1)!.terminated?.('later failure');
+    t.advance(6_000);
+    t.registry.upsert(speaker('1'));
+    await t.supervisor.reconcile();
+    assert.equal(t.created.length, pauses.length + 2);
+  } finally {
+    await t.cleanup();
+  }
+});
